@@ -1,0 +1,10 @@
+version: 1
+frontend:
+  phases:
+    build:
+      commands:
+        - echo "Static PulseGuard frontend ready"
+  artifacts:
+    baseDirectory: .
+    files:
+      - index.html
