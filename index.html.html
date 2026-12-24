@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PulseGuard — Serverless Uptime & Incident Console</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #162033;
+      --border: #2a3b55;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --up-bg: #14532d; --up-fg: #86efac;
+      --deg-bg: #422006; --deg-fg: #fde047;
+      --dn-bg: #450a0a; --dn-fg: #fca5a5;
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      max-width: 980px; margin: 2rem auto; padding: 0 1rem;
+      background: var(--bg); color: var(--text);
+    }
+    h1 { margin: 0 0 0.25rem; }
+    .muted { color: var(--muted); font-size: 0.88rem; }
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 0.75rem; margin: 1rem 0;
+    }
+    .card, .kpi {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 10px; padding: 0.95rem 1.15rem; margin-bottom: 1rem;
+    }
+    .kpi .val { font-size: 1.45rem; font-weight: 700; color: var(--accent); margin-top: 0.2rem; }
+    form { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+    input, button {
+      padding: 0.6rem 0.85rem; border-radius: 7px;
+      border: 1px solid var(--border); font-size: 0.92rem;
+    }
+    input { flex: 1; min-width: 190px; background: var(--bg); color: var(--text); }
+    button { background: var(--accent); color: #06101d; font-weight: 700; cursor: pointer; border: none; }
+    button.secondary { background: #26354d; color: var(--text); border: 1px solid var(--border); }
+    table { width: 100%; border-collapse: collapse; margin-top: 0.6rem; }
+    th, td { text-align: left; padding: 0.55rem; border-bottom: 1px solid var(--border); font-size: 0.88rem; word-break: break-word; }
+    .badge { padding: 0.16rem 0.55rem; border-radius: 999px; font-size: 0.78rem; font-weight: 700; }
+    .UP { background: var(--up-bg); color: var(--up-fg); }
+    .DEGRADED { background: var(--deg-bg); color: var(--deg-fg); }
+    .DOWN { background: var(--dn-bg); color: var(--dn-fg); }
+    #incidents { margin: 0.5rem 0 0; padding-left: 1.2rem; }
+  </style>
+</head>
+<body>
+  <h1>PulseGuard</h1>
+  <p class="muted">Serverless uptime &amp; incident monitor (AWS Lambda + DynamoDB + SQS + SNS + EventBridge + CloudWatch + GitHub Pages; zero app S3 buckets).</p>
+
+  <div class="grid">
+    <div class="kpi"><div class="muted">Monitors</div><div id="kTotal" class="val">0</div></div>
+    <div class="kpi"><div class="muted">UP</div><div id="kUp" class="val">0</div></div>
+    <div class="kpi"><div class="muted">DOWN / Degraded</div><div id="kDown" class="val">0</div></div>
+    <div class="kpi"><div class="muted">Avg Latency</div><div id="kLat" class="val">0 ms</div></div>
+  </div>
+
+  <div class="card">
+    <form id="addForm">
+      <input id="nameInput" placeholder="Service name (e.g., AWS Health)" required />
+      <input id="urlInput" type="url" placeholder="https://health.aws.amazon.com" required />
+      <button type="submit">Add Monitor</button>
+      <button type="button" id="checkBtn" class="secondary">Run Check Now</button>
+      <button type="button" id="syncBtn" class="secondary">Sync API</button>
+      <button type="button" id="csvBtn" class="secondary">Export CSV</button>
+      <button type="button" id="jsonBtn" class="secondary">Export JSON</button>
+    </form>
+    <p id="modeText" class="muted">Backend: Checking configuration...</p>
+  </div>
+
+  <div class="card">
+    <strong>Monitored Endpoints</strong>
+    <table>
+      <thead>
+        <tr><th>Name</th><th>URL</th><th>Status</th><th>HTTP</th><th>Latency</th><th>Reason</th><th>Fails</th><th>Last Checked</th></tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <strong>Incident Timeline</strong>
+    <ul id="incidents" class="muted"></ul>
+  </div>
+
+  <script>
+    // Paste your SAM FunctionUrl output here after deployment (e.g. https://xxxx.lambda-url.us-west-2.on.aws/)
+    const API_URL = "";
+    const STORAGE_KEY = "pulseguard_final_state_v1";
+
+    let state = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{"monitors":[],"incidents":[]}');
+    let liveBackend = false;
+
+    function nowUtc() {
+      return new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC";
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+    }
+
+    function recordTransitions(prevList, nextList) {
+      const prevMap = new Map((prevList || []).map(m => [m.id, m.status]));
+      const ts = nowUtc();
+      for (const m of nextList || []) {
+        const oldStatus = prevMap.get(m.id);
+        if (m.status !== "UP" && oldStatus !== m.status) {
+          state.incidents.push({ ts, name: m.name, status: m.status, reason: m.reason || "ERR" });
+        }
+      }
+      state.incidents = state.incidents.slice(-50);
+    }
+
+    function render() {
+      const ms = state.monitors || [];
+      const up = ms.filter(m => m.status === "UP").length;
+      const down = ms.length - up;
+      const avg = ms.length ? Math.round(ms.reduce((s, m) => s + (m.latencyMs || 0), 0) / ms.length) : 0;
+
+      document.getElementById("kTotal").textContent = ms.length;
+      document.getElementById("kUp").textContent = up;
+      document.getElementById("kDown").textContent = down;
+      document.getElementById("kLat").textContent = avg + " ms";
+
+      document.getElementById("rows").innerHTML = ms.map(m => `
+        <tr>
+          <td>${escapeHtml(m.name)}</td>
+          <td>${escapeHtml(m.url)}</td>
+          <td><span class="badge ${escapeHtml(m.status)}">${escapeHtml(m.status)}</span></td>
+          <td>${Number(m.httpCode || 0)}</td>
+          <td>${Number(m.latencyMs || 0)} ms</td>
+          <td>${escapeHtml(m.reason || "OK")}</td>
+          <td>${Number(m.streakFailures || 0)}</td>
+          <td>${escapeHtml(m.lastChecked || "")}</td>
+        </tr>
+      `).join("");
+
+      const evs = (state.incidents || []).slice(-15).reverse();
+      document.getElementById("incidents").innerHTML = evs.length
+        ? evs.map(ev => `<li>[${escapeHtml(ev.ts)}] ${escapeHtml(ev.name)} → ${escapeHtml(ev.status)} (${escapeHtml(ev.reason)})</li>`).join("")
+        : "<li>No incidents recorded yet.</li>";
+
+      document.getElementById("modeText").textContent = liveBackend
+        ? `Backend: Connected to AWS Lambda (${API_URL})`
+        : "Backend: Local browser fallback (set API_URL after SAM deploy for DynamoDB persistence).";
+
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    }
+
+    async function apiRequest(method, payload = null) {
+      if (!API_URL) return null;
+      const opts = { method, headers: {} };
+      if (method === "POST") {
+        opts.headers["Content-Type"] = "application/json";
+        opts.body = JSON.stringify(payload || {});
+      }
+      const res = await fetch(API_URL, opts);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    }
+
+    async function localProbe(url) {
+      const t0 = performance.now();
+      try {
+        await fetch(url, { mode: "no-cors", cache: "no-store" });
+        return { status: "UP", httpCode: 200, latencyMs: Math.round(performance.now() - t0), reason: "NO_CORS_OK" };
+      } catch {
+        return { status: "DOWN", httpCode: 0, latencyMs: Math.round(performance.now() - t0), reason: "NET_ERR" };
+      }
+    }
+
+    async function syncFromBackend() {
+      if (!API_URL) { liveBackend = false; render(); return; }
+      try {
+        const data = await apiRequest("GET");
+        if (data && Array.isArray(data.monitors)) {
+          recordTransitions(state.monitors, data.monitors);
+          state.monitors = data.monitors;
+          liveBackend = true;
+        }
+      } catch {
+        liveBackend = false;
+      }
+      render();
+    }
+
+    document.getElementById("addForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = document.getElementById("nameInput").value.trim();
+      const url = document.getElementById("urlInput").value.trim();
+      if (!name || !url) return;
+
+      try {
+        const data = await apiRequest("POST", { action: "add", name, url });
+        if (data && Array.isArray(data.monitors)) {
+          recordTransitions(state.monitors, data.monitors);
+          state.monitors = data.monitors;
+          liveBackend = true;
+          render();
+          e.target.reset();
+          return;
+        }
+      } catch {
+        liveBackend = false;
+      }
+
+      const probe = await localProbe(url);
+      const ts = nowUtc();
+      const item = {
+        id: String(Date.now()), name, url, ...probe,
+        streakFailures: probe.status === "UP" ? 0 : 1,
+        lastChecked: ts
+      };
+      state.monitors.push(item);
+      if (item.status !== "UP") state.incidents.push({ ts, name, status: item.status, reason: item.reason });
+      render();
+      e.target.reset();
+    });
+
+    document.getElementById("checkBtn").addEventListener("click", async () => {
+      try {
+        const data = await apiRequest("POST", { action: "check" });
+        if (data && Array.isArray(data.monitors)) {
+          recordTransitions(state.monitors, data.monitors);
+          state.monitors = data.monitors;
+          liveBackend = true;
+          render();
+          return;
+        }
+      } catch {
+        liveBackend = false;
+      }
+
+      const prev = JSON.parse(JSON.stringify(state.monitors || []));
+      const ts = nowUtc();
+      for (const m of state.monitors) {
+        const probe = await localProbe(m.url);
+        Object.assign(m, probe, {
+          streakFailures: probe.status === "UP" ? 0 : (m.streakFailures || 0) + 1,
+          lastChecked: ts
+        });
+      }
+      recordTransitions(prev, state.monitors);
+      render();
+    });
+
+    document.getElementById("syncBtn").addEventListener("click", syncFromBackend);
+
+    function downloadFile(filename, content, mime) {
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    document.getElementById("csvBtn").addEventListener("click", () => {
+      const hdr = "id,name,url,status,httpCode,latencyMs,reason,streakFailures,lastChecked";
+      const rows = (state.monitors || []).map(m =>
+        [m.id, m.name, m.url, m.status, m.httpCode, m.latencyMs, m.reason, m.streakFailures, m.lastChecked]
+          .map(v => `"${String(v ?? "").replace(/"/g, '""')}"`).join(",")
+      );
+      downloadFile("pulseguard-report.csv", [hdr, ...rows].join("\n"), "text/csv");
+    });
+
+    document.getElementById("jsonBtn").addEventListener("click", () => {
+      downloadFile("pulseguard-report.json", JSON.stringify(state, null, 2), "application/json");
+    });
+
+    syncFromBackend();
+  </script>
+</body>
+</html>
