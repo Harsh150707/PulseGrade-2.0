@@ -1,0 +1,6 @@
+.aws-sam/
+__pycache__/
+*.py[cod]
+*.zip
+response.json
+.DS_Store
