@@ -1,0 +1,29 @@
+name: PulseGuard Heartbeat
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe key endpoints
+        run: |
+          python3 - << 'PY'
+          import json, time, urllib.request
+          targets = [
+              ("GitHub", "https://github.com"),
+              ("AWS Health", "https://health.aws.amazon.com"),
+          ]
+          results = []
+          for name, url in targets:
+              t0 = time.time()
+              try:
+                  with urllib.request.urlopen(url, timeout=8) as r:
+                      results.append({"name": name, "status": "UP", "code": r.getcode(), "ms": int((time.time()-t0)*1000)})
+              except Exception as e:
+                  results.append({"name": name, "status": "DOWN", "code": 0, "ms": int((time.time()-t0)*1000), "err": type(e).__name__})
+          print(json.dumps(results, indent=2))
+          PY
