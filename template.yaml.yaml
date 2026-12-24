@@ -1,0 +1,95 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: PulseGuard - Zero-S3-App Serverless Uptime & Incident Monitor
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional email for SNS incident alerts
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+
+Resources:
+  MonitorsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: PulseGuardMonitors
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: monitorId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: monitorId
+          KeyType: HASH
+
+  IncidentQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: PulseGuardIncidents
+      MessageRetentionPeriod: 86400
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: PulseGuardAlerts
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  PulseGuardApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: PulseGuardAPI
+      Runtime: python3.12
+      Handler: lambda_function.lambda_handler
+      Architectures:
+        - arm64
+      CodeUri: .
+      Timeout: 15
+      MemorySize: 256
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowOrigins: ["*"]
+          AllowMethods: ["GET", "POST", "OPTIONS"]
+          AllowHeaders: ["Content-Type"]
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref MonitorsTable
+          SNS_TOPIC_ARN: !Ref AlertTopic
+          SQS_QUEUE_URL: !Ref IncidentQueue
+          METRIC_NAMESPACE: PulseGuard/Uptime
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MonitorsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertTopic.TopicName
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt IncidentQueue.QueueName
+        - CloudWatchPutMetricPolicy: {}
+      Events:
+        HeartbeatSchedule:
+          Type: Schedule
+          Properties:
+            Schedule: rate(15 minutes)
+
+  PulseGuardLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/PulseGuardAPI
+      RetentionInDays: 14
+
+Outputs:
+  FunctionUrl:
+    Value: !GetAtt PulseGuardApiFunctionUrl.FunctionUrl
+  TableName:
+    Value: !Ref MonitorsTable
+  AlertTopicArn:
+    Value: !Ref AlertTopic
